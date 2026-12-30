@@ -6,7 +6,13 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import httpProxy from 'http-proxy';
 import pc from 'picocolors';
-import { syncHostsBlock, clearHostsBlock, HOSTMAGIC_SETTINGS_DOMAIN, ensureSystemHostsEntry } from './hosts.js';
+import {
+  syncHostsBlock,
+  clearHostsBlock,
+  HOSTMAGIC_SETTINGS_DOMAIN,
+  ensureSystemHostsEntry,
+  isValidHostsDomain,
+} from './hosts.js';
 import {
   getKnownProjects,
   registerProjectInGlobalRegistry,
@@ -595,6 +601,30 @@ export class ReverseProxyServer {
       return;
     }
 
+    // Security boundary: control plane (dashboard + /__hostmagic/* management API)
+    // is strictly restricted to authenticated local loopback requests.
+    // Proxied application routes remain accessible on the LAN as intended.
+    const isControlPlaneRequest =
+      isSettingsHost || pathname === '/__hostmagic' || pathname.startsWith('/__hostmagic/');
+    if (isControlPlaneRequest) {
+      const authorized = await this.authorizeControlPlaneRequest(req);
+      if (!authorized) {
+        const wantsJson =
+          pathname.startsWith('/__hostmagic/api/') ||
+          (isSettingsHost && pathname.startsWith('/api/')) ||
+          pathname === '/__hostmagic/status' ||
+          pathname === '/__hostmagic/register' ||
+          pathname === '/__hostmagic/unregister' ||
+          pathname === '/__hostmagic/refresh-settings';
+        res.writeHead(403, {
+          'Content-Type': wantsJson ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(wantsJson ? JSON.stringify({ error: 'Forbidden: local control-plane access only' }) : 'Forbidden');
+        return;
+      }
+    }
+
     // 1. Hostmagic Settings & Hub Dashboard
     if (
       (isSettingsHost && (url === '/' || url === '' || url === '/settings' || url === '/dashboard')) ||
@@ -744,6 +774,11 @@ export class ReverseProxyServer {
           if (body && body.domain && body.targetPort) {
             const cleanDomain = String(body.domain).toLowerCase().trim();
             const portNum = parseInt(String(body.targetPort), 10);
+            if (!isValidHostsDomain(cleanDomain) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Invalid domain or targetPort' }));
+              return;
+            }
             const projName = String(body.name || body.projectName || 'custom').trim();
             const sName = String(body.serviceName || cleanDomain.split('.')[0]).trim();
             const sType = String(body.type || 'custom').trim();
@@ -1222,6 +1257,20 @@ export class ReverseProxyServer {
         try {
           const body = await this.readJsonBody(req);
           if (body && body.name && Array.isArray(body.routes)) {
+            const validRoutes = body.routes.every(
+              (r: any) =>
+                r &&
+                typeof r.domain === 'string' &&
+                isValidHostsDomain(r.domain) &&
+                Number.isInteger(Number(r.targetPort)) &&
+                Number(r.targetPort) >= 1 &&
+                Number(r.targetPort) <= 65535
+            );
+            if (!validRoutes) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Invalid route domain or port in project payload' }));
+              return;
+            }
             this.registerProject(body);
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: true, project: body.name }));
@@ -2145,6 +2194,130 @@ export class ReverseProxyServer {
     return firstDomain || undefined;
   }
 
+  private isLoopbackRemoteAddress(remoteAddress?: string): boolean {
+    if (!remoteAddress) return false;
+    const addr = remoteAddress.trim().toLowerCase();
+    if (addr === '::1') return true;
+    const ipv4 = addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+    const octets = ipv4.split('.');
+    if (octets.length !== 4) return false;
+    const nums = octets.map((part) => Number(part));
+    return nums[0] === 127 && nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+  }
+
+  private normalizeHttpOrigin(rawOrigin: string): string | null {
+    try {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol !== 'http:') return null;
+      const defaultPort = parsed.port === '80' ? '' : parsed.port;
+      return `http://${parsed.hostname.toLowerCase()}${defaultPort ? `:${defaultPort}` : ''}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private parseHostHeader(rawHost: string): { hostname: string; normalizedOrigin: string } | null {
+    const trimmed = rawHost.trim().toLowerCase();
+    if (!trimmed || /[\s/\\@#?]/.test(trimmed)) return null;
+    try {
+      const parsed = new URL(`http://${trimmed}`);
+      const defaultPort = parsed.port === '80' ? '' : parsed.port;
+      const hostname = parsed.hostname.toLowerCase();
+      if (!hostname) return null;
+      return {
+        hostname,
+        normalizedOrigin: `http://${hostname}${defaultPort ? `:${defaultPort}` : ''}`,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Verifies that a control-plane request originates directly from the local machine
+   * and is not a remote LAN request, proxied/tunneled request, DNS rebinding attempt,
+   * or cross-site browser CSRF request.
+   */
+  private async authorizeControlPlaneRequest(req: http.IncomingMessage): Promise<boolean> {
+    // 1. Must come from a loopback TCP socket peer
+    if (!this.isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+      return false;
+    }
+
+    // 2. Reject proxied/tunneled requests that appear as loopback via a forwarder
+    if (
+      req.headers['x-forwarded-for'] !== undefined ||
+      req.headers['x-real-ip'] !== undefined ||
+      req.headers['forwarded'] !== undefined ||
+      req.headers['cf-connecting-ip'] !== undefined
+    ) {
+      return false;
+    }
+
+    // 3. Parse and validate Host header against allowed local hostnames
+    const hostInfo = this.parseHostHeader(req.headers.host || '');
+    if (!hostInfo) {
+      return false;
+    }
+
+    // 4. Reject cross-site Fetch Metadata requests from browsers
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'same-site' && secFetchSite !== 'none') {
+      return false;
+    }
+
+    // 5. Validate Origin header when present (blocks cross-origin & sandboxed "null" origins)
+    const originHeader = req.headers.origin;
+    if (originHeader !== undefined) {
+      const normalizedOrigin = this.normalizeHttpOrigin(String(originHeader));
+      if (!normalizedOrigin || normalizedOrigin !== hostInfo.normalizedOrigin) {
+        return false;
+      }
+    }
+
+    // 6. Harden mutating requests against simple-CORS CSRF (e.g. text/plain POSTs) and foreign Referer
+    const method = (req.method || 'GET').toUpperCase();
+    const isMutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+    if (isMutating) {
+      const contentType = req.headers['content-type'];
+      if (contentType !== undefined) {
+        const mediaType = String(contentType).split(';')[0].trim().toLowerCase();
+        if (mediaType && mediaType !== 'application/json') {
+          return false;
+        }
+      }
+      const refererHeader = req.headers.referer;
+      if (refererHeader !== undefined) {
+        const normalizedReferer = this.normalizeHttpOrigin(String(refererHeader));
+        if (!normalizedReferer || normalizedReferer !== hostInfo.normalizedOrigin) {
+          return false;
+        }
+      }
+    }
+
+    // 7. Confirm Host is a known local Hostmagic hostname
+    const { hostname } = hostInfo;
+    if (
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname === '[::1]' ||
+      hostname === HOSTMAGIC_SETTINGS_DOMAIN ||
+      hostname === 'settings.hostmagic' ||
+      hostname.endsWith('.test') ||
+      hostname.endsWith('.localhost') ||
+      this.routes.has(hostname)
+    ) {
+      return true;
+    }
+
+    // Allow domains belonging to registered projects even when stopped
+    const knownProjects = await getKnownProjects().catch(() => []);
+    return knownProjects.some((p: any) =>
+      Array.isArray(p?.services) &&
+      p.services.some((s: any) => typeof s?.domain === 'string' && s.domain.toLowerCase() === hostname)
+    );
+  }
+
   private readJsonBody(req: http.IncomingMessage): Promise<any> {
     return new Promise((resolve, reject) => {
       let data = '';
@@ -3051,7 +3224,7 @@ export class ReverseProxyServer {
       this.oauthBridgeServer.on('upgrade', this.upgradeHandler);
 
       await new Promise<void>((resolve) => {
-        this.oauthBridgeServer!.listen(oauthPort, '0.0.0.0', () => {
+        this.oauthBridgeServer!.listen(oauthPort, '127.0.0.1', () => {
           resolve();
         });
 

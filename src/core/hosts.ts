@@ -30,16 +30,48 @@ export async function isElevated(): Promise<boolean> {
   }
 }
 
+const VALID_HOSTS_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
+/**
+ * Validates that a hostname is safe to write into the system hosts file
+ * (no whitespace, comments, line breaks, or control characters).
+ */
+export function isValidHostsDomain(domain: string): boolean {
+  if (typeof domain !== 'string') return false;
+  const trimmed = domain.trim();
+  if (!trimmed || trimmed.length > 253) return false;
+  if (/[\s#\r\n\0]/.test(trimmed)) return false;
+  return VALID_HOSTS_DOMAIN_RE.test(trimmed);
+}
+
+/**
+ * Sanitizes a project label used in hosts block delimiters to prevent line/comment injection.
+ */
+export function sanitizeHostsLabel(projectName: string): string {
+  return String(projectName ?? '')
+    .replace(/[\r\n\0#]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim() || 'unnamed';
+}
+
 /**
  * Formats hosts entries inside a delimited block for a specific project.
  */
 export function formatBlock(projectName: string, domains: string[], customEol?: string): string {
   const eol = customEol || (process.platform === 'win32' ? '\r\n' : '\n');
-  const uniqueDomains = Array.from(new Set(domains)).filter(Boolean);
+  const safeProjectName = sanitizeHostsLabel(projectName);
+  const uniqueDomains = Array.from(
+    new Set(
+      domains
+        .map((d) => (typeof d === 'string' ? d.trim() : ''))
+        .filter((d) => isValidHostsDomain(d))
+    )
+  );
   const lines = [
-    `# BEGIN hostmagic:${projectName}`,
+    `# BEGIN hostmagic:${safeProjectName}`,
     ...uniqueDomains.map((domain) => `127.0.0.1  ${domain}`),
-    `# END hostmagic:${projectName}`,
+    `# END hostmagic:${safeProjectName}`,
   ];
   return lines.join(eol);
 }
@@ -53,14 +85,15 @@ export function updateHostsContent(
   domains: string[]
 ): string {
   const eol = currentContent.includes('\r\n') ? '\r\n' : '\n';
-  const newBlock = formatBlock(projectName, domains, eol);
+  const safeProjectName = sanitizeHostsLabel(projectName);
+  const newBlock = formatBlock(safeProjectName, domains, eol);
 
   // Clean up any orphaned legacy artifacts like ":projectName" on their own line
   const cleanedContent = currentContent.replace(/^[ \t]*:[a-zA-Z0-9_-]+[ \t]*(?:\r?\n|$)/gm, '');
 
   // Regex matches exact named project block
   const namedRegex = new RegExp(
-    `# BEGIN hostmagic:${escapeRegex(projectName)}[\\s\\S]*?# END hostmagic:${escapeRegex(projectName)}(?:\\r?\\n)?`,
+    `# BEGIN hostmagic:${escapeRegex(safeProjectName)}[\\s\\S]*?# END hostmagic:${escapeRegex(safeProjectName)}(?:\\r?\\n)?`,
     'g'
   );
   // Matches legacy non-named hostmagic block strictly without :projectName
